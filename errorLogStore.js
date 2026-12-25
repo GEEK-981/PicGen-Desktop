@@ -39,6 +39,13 @@ function sanitizeString(value, maxLength = MAX_CONTEXT_STRING_LENGTH) {
 }
 
 function sanitizeValue(value, key = '', depth = 0) {
+    // 供应商返回的结果图临时下载链接可能带有签名参数（如 ?token=...）或长签名串，
+    // 必须原样保留，用户才能在错误日志里直接点击「重新下载」。
+    if (key === 'resultUrl' && typeof value === 'string') {
+        const trimmed = value.trim();
+        if (/^https?:\/\//i.test(trimmed)) return clampText(trimmed, 4096);
+        return '[omitted]';
+    }
     if (SECRET_KEY_PATTERN.test(key)) return '[redacted]';
     if (BINARY_KEY_PATTERN.test(key) || PROMPT_KEY_PATTERN.test(key)) return '[omitted]';
     if (value == null || typeof value === 'boolean' || typeof value === 'number') return value;
@@ -72,7 +79,9 @@ function createFingerprint(entry) {
         entry.httpStatus,
         entry.providerId,
         entry.model,
-        entry.operation
+        entry.operation,
+        entry.details?.resultUrl || '',
+        entry.details?.providerTaskId || ''
     ].join('|');
     return crypto.createHash('sha256').update(material).digest('hex').slice(0, 24);
 }
@@ -194,6 +203,33 @@ class ErrorLogStore {
             await this._save();
 
             const publicEntry = this._cloneEntry(stored);
+            for (const listener of this.listeners) {
+                try { listener(publicEntry); } catch { /* Listener failures must not block logging. */ }
+            }
+            return publicEntry;
+        });
+    }
+
+    async get(id) {
+        return this._enqueue(async () => {
+            await this._ensureLoaded();
+            const entry = this.entries.find(item => item.id === id);
+            return entry ? this._cloneEntry(entry) : null;
+        });
+    }
+
+    async updateDetails(id, patch = {}) {
+        return this._enqueue(async () => {
+            await this._ensureLoaded();
+            const entry = this.entries.find(item => item.id === id);
+            if (!entry || !patch || typeof patch !== 'object') return null;
+            const sanitizedPatch = sanitizeValue(patch, 'details');
+            entry.details = {
+                ...(entry.details && typeof entry.details === 'object' ? entry.details : {}),
+                ...(sanitizedPatch && typeof sanitizedPatch === 'object' ? sanitizedPatch : {})
+            };
+            await this._save();
+            const publicEntry = this._cloneEntry(entry);
             for (const listener of this.listeners) {
                 try { listener(publicEntry); } catch { /* Listener failures must not block logging. */ }
             }

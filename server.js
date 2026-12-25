@@ -15,6 +15,8 @@ const { FailoverConfigStore, normalizeStrategy, normalizeTaskRouting } = require
 const { ProxyConfigStore, environmentProxyFor } = require('./proxyConfig');
 const { McpConfigStore } = require('./mcpConfig');
 const {
+    downloadImageAsBase64,
+    fetchGrsaiTaskResult,
     optimizePrompt,
     reversePrompt,
     discoverImageProviderCapabilities,
@@ -805,6 +807,142 @@ function createServerApp(options = {}) {
             });
             output.error(error);
         } finally { output.dispose(); }
+    });
+
+    app.post('/api/tasks/redownload', async (req, res) => {
+        const controller = new AbortController();
+        res.on('close', () => {
+            if (!res.writableEnded) controller.abort();
+        });
+        let targetUrl = '';
+        try {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const taskId = String(body.taskId || '').trim();
+            const errorLogId = String(body.errorLogId || '').trim();
+            const transport = ['auto', 'proxy', 'direct'].includes(String(body.transport || '').toLowerCase())
+                ? String(body.transport).toLowerCase()
+                : 'auto';
+            const existingTask = taskId ? taskQueue.getTask(taskId) : null;
+            const existingLog = (errorLogId && errorLogStore?.get) ? await errorLogStore.get(errorLogId) : null;
+
+            targetUrl = String(body.url || existingTask?.resultUrl || existingLog?.details?.resultUrl || '').trim();
+            const resolvedProviderTaskId = String(body.providerTaskId || existingTask?.providerTaskId || existingLog?.details?.providerTaskId || '').trim();
+            const resolvedProviderId = String(body.providerId || existingTask?.providerId || existingLog?.providerId || '').trim();
+            const resolvedProtocol = String(body.protocol || existingTask?.protocol || existingLog?.protocol || '').trim();
+            const resolvedModel = String(body.model || existingTask?.model || existingLog?.model || '').trim();
+            const resolvedProviderName = String(body.providerName || existingTask?.providerName || existingLog?.providerName || '').trim();
+
+            if (!targetUrl && resolvedProviderTaskId) {
+                let provider = resolvedProviderId ? await getImageProvider(resolvedProviderId) : null;
+                if (!provider) {
+                    const allProviders = await providerStore.list();
+                    provider = allProviders.find(item =>
+                        (resolvedProviderName && item.name === resolvedProviderName)
+                        || String(item.baseUrl || item.url || '').toLowerCase().includes('grsai')
+                    ) || null;
+                }
+                const providerUrl = provider?.baseUrl || provider?.url || '';
+                const apiKey = provider?.apiKey || (Array.isArray(provider?.apiKeys) ? provider.apiKeys[0] : '') || '';
+                if (!providerUrl || !apiKey) {
+                    return res.status(400).json({ error: '未找到对应的供应商配置，无法查询任务结果' });
+                }
+                const polled = await fetchGrsaiTaskResult({
+                    provider: providerUrl,
+                    apiKey,
+                    protocol: resolvedProtocol,
+                    model: resolvedModel,
+                    taskId: resolvedProviderTaskId,
+                    signal: controller.signal,
+                    downloadTransport: transport
+                });
+                if (polled.status === 'running') {
+                    return res.status(409).json({ error: '供应商仍在生成该图片，请稍后再试', status: 'running', state: polled.state });
+                }
+                if (polled.status === 'failed') {
+                    return res.status(422).json({ error: `供应商任务已失败：${polled.reason || '未知原因'}`, status: 'failed' });
+                }
+                targetUrl = String(polled.resultUrl || '').trim();
+                if (targetUrl && errorLogId && errorLogStore?.updateDetails) {
+                    await errorLogStore.updateDetails(errorLogId, { resultUrl: targetUrl });
+                }
+            }
+
+            if (!targetUrl || !/^(?:https?:\/\/|data:image\/)/i.test(targetUrl)) {
+                return res.status(400).json({ error: '缺少有效的图片下载链接' });
+            }
+
+            const requestedRetries = Number(body.retryAttempts);
+            const downloadRetryAttempts = Number.isFinite(requestedRetries) && requestedRetries >= 1
+                ? Math.min(20, Math.floor(requestedRetries))
+                : (transport === 'auto' ? 6 : 4);
+            const downloaded = await downloadImageAsBase64(targetUrl, {
+                signal: controller.signal,
+                downloadTransport: transport,
+                downloadRetryAttempts,
+                ...(body.proxyUrl ? { proxyUrl: String(body.proxyUrl) } : {})
+            });
+
+            const syntheticTask = {
+                id: taskId || `redownload_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                prompt: String(body.prompt || existingTask?.prompt || ''),
+                ratio: String(body.ratio || existingTask?.ratio || existingLog?.details?.ratio || '1:1'),
+                imageSize: String(body.imageSize || existingTask?.imageSize || existingLog?.details?.imageSize || ''),
+                model: resolvedModel,
+                providerName: resolvedProviderName,
+                completedAt: Date.now()
+            };
+            const saved = typeof options.resultStore === 'function'
+                ? await options.resultStore(syntheticTask, downloaded)
+                : {
+                    id: syntheticTask.id,
+                    base64: downloaded.base64,
+                    mimeType: downloaded.mimeType || 'image/png',
+                    createdAt: syntheticTask.completedAt
+                };
+
+            if (taskId) {
+                taskQueue.markTaskRedownloaded(taskId, saved, targetUrl);
+            }
+            const routeUsed = downloaded.downloadRoute || (transport === 'proxy' ? 'proxy' : 'direct');
+            let updatedErrorLog = null;
+            if (errorLogId && errorLogStore?.updateDetails) {
+                updatedErrorLog = await errorLogStore.updateDetails(errorLogId, {
+                    resultUrl: targetUrl,
+                    recovered: {
+                        id: saved?.id || syntheticTask.id,
+                        filePath: saved?.filePath || '',
+                        fileName: saved?.fileName || '',
+                        route: routeUsed,
+                        recoveredAt: Date.now()
+                    }
+                });
+            }
+            broadcast('task:redownloaded', {
+                taskId: syntheticTask.id,
+                errorLogId,
+                result: saved,
+                route: routeUsed,
+                resultUrl: targetUrl
+            });
+            res.json({
+                success: true,
+                result: saved,
+                route: routeUsed,
+                resultUrl: targetUrl,
+                attempts: downloaded.downloadAttempts || [],
+                errorLog: updatedErrorLog
+            });
+        } catch (error) {
+            if (controller.signal.aborted) return;
+            const status = error?.code === 'NO_PROXY_CONFIGURED' ? 400 : 502;
+            res.status(status).json({
+                error: error?.message || '重新下载失败',
+                code: error?.code || 'RESULT_DOWNLOAD_FAILED',
+                resultUrl: targetUrl || error?.resultUrl || '',
+                triedRoutes: error?.triedRoutes || [],
+                downloadAttempts: error?.downloadAttempts || []
+            });
+        }
     });
 
     app.get('/api/tasks', (req, res) => {

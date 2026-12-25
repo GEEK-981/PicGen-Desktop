@@ -79,3 +79,40 @@ test('explicit non-Grsai protocol remains authoritative', () => {
     assert.equal(adapter.shouldUse('https://grsai.dakka.com.cn', 'nano-banana-2', 'gemini-native'), false);
     assert.equal(adapter.shouldUse('https://grsai.dakka.com.cn', 'nano-banana-2', 'auto'), true);
 });
+
+test('failed Grsai poll extracts inner failure_reason instead of outer envelope msg=success', async t => {
+    const server = http.createServer((request, response) => {
+        request.resume();
+        response.setHeader('Content-Type', 'application/json');
+        if (request.url === '/v1/draw/nano-banana') {
+            response.end(JSON.stringify({ code: 0, msg: 'success', data: { id: 'task-fail-1' } }));
+            return;
+        }
+        response.end(JSON.stringify({
+            code: 0,
+            msg: 'success',
+            data: {
+                id: 'task-fail-1',
+                status: 'failed',
+                failure_reason: 'upstream model overloaded'
+            }
+        }));
+    });
+    const baseUrl = await listen(server);
+    t.after(() => new Promise(resolve => server.close(resolve)));
+
+    await assert.rejects(generateImage({
+        provider: baseUrl,
+        apiKey: 'test-key',
+        model: 'nano-banana-2',
+        protocol: PROTOCOLS.GRSAI_NANO_BANANA,
+        prompt: 'test failure reason',
+        ratio: '1:1',
+        imageSize: '1K'
+    }, { grsaiPollIntervalMs: 1 }), error => {
+        assert.match(error.message, /upstream model overloaded/);
+        assert.doesNotMatch(error.message, /: success$/);
+        assert.equal(error.providerTaskId, 'task-fail-1');
+        return true;
+    });
+});

@@ -144,6 +144,7 @@ const state = {
     errorLogs: [],
     errorLogUnreadCount: 0,
     expandedErrorLogIds: new Set(),
+    redownloadingErrorIds: new Map(),
     mentionItems: [],
     pendingMaskEdits: new Map(),
     mentionIndex: 0,
@@ -1229,6 +1230,109 @@ function updateErrorLogBadge() {
     el.errorLogBadge.setAttribute('aria-label', `${count} 条未读错误`);
 }
 
+function extractRecoverableErrorInfo(entry) {
+    if (!entry || typeof entry !== 'object') return { resultUrl: '', providerTaskId: '', recovered: null };
+    const rawUrl = String(entry.details?.resultUrl || entry.resultUrl || '').trim();
+    const resultUrl = /^(?:https?:\/\/|data:image\/)/i.test(rawUrl) ? rawUrl : '';
+    const isGrsai = String(entry.protocol || '').toLowerCase().startsWith('grsai')
+        || String(entry.providerName || '').toLowerCase().includes('grsai');
+    let providerTaskId = String(entry.details?.providerTaskId || entry.providerTaskId || '').trim();
+    if (!providerTaskId && isGrsai) {
+        const matched = String(entry.message || '').match(/taskId=([A-Za-z0-9_-]+)/);
+        if (matched) providerTaskId = matched[1];
+    }
+    const recovered = entry.details?.recovered && typeof entry.details.recovered === 'object'
+        ? entry.details.recovered
+        : null;
+    return { resultUrl, providerTaskId: isGrsai ? providerTaskId : '', recovered };
+}
+
+function formatDownloadRouteLabel(route) {
+    if (route === 'proxy') return '代理';
+    if (route === 'direct') return '直连';
+    return '自动';
+}
+
+async function redownloadResultPayload(payload = {}, transport = 'auto', busyKey = '') {
+    const key = String(busyKey || payload.errorLogId || payload.taskId || payload.url || '');
+    if (key && state.redownloadingErrorIds.has(key)) return null;
+    if (key) state.redownloadingErrorIds.set(key, transport);
+    if (state.activeView === 'logs') renderErrorLogs();
+    try {
+        const response = await fetch(`${state.serverUrl}/api/tasks/redownload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...payload, transport })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            if (data?.resultUrl && payload.errorLogId) {
+                const target = state.errorLogs.find(item => item.id === payload.errorLogId);
+                if (target) {
+                    target.details = { ...(target.details || {}), resultUrl: data.resultUrl };
+                }
+            }
+            throw new Error(data?.error || `重新下载失败 (HTTP ${response.status})`);
+        }
+        if (data?.result) {
+            mergeHistoryRecord({
+                id: payload.taskId || data.result.id,
+                prompt: payload.prompt || '',
+                ratio: payload.ratio || '1:1',
+                model: payload.model || '',
+                providerName: payload.providerName || '',
+                createdAt: data.result.createdAt || Date.now(),
+                ...data.result
+            });
+            if (payload.taskId) state.savedImageTaskIds.add(payload.taskId);
+            if (data.result.id) state.savedImageTaskIds.add(data.result.id);
+        }
+        if (data?.errorLog?.id) {
+            const index = state.errorLogs.findIndex(item => item.id === data.errorLog.id);
+            if (index >= 0) state.errorLogs[index] = data.errorLog;
+        } else if (payload.errorLogId) {
+            const target = state.errorLogs.find(item => item.id === payload.errorLogId);
+            if (target) {
+                target.details = {
+                    ...(target.details || {}),
+                    ...(data?.resultUrl ? { resultUrl: data.resultUrl } : {}),
+                    recovered: {
+                        id: data?.result?.id || payload.taskId || '',
+                        filePath: data?.result?.filePath || '',
+                        fileName: data?.result?.fileName || '',
+                        route: data?.route || transport,
+                        recoveredAt: Date.now()
+                    }
+                };
+            }
+        }
+        showToast(`重新下载成功（经${formatDownloadRouteLabel(data?.route || transport)}），已保存到历史图片`, 'success');
+        return data;
+    } catch (error) {
+        showToast(`重新下载失败：${error.message}`, 'error');
+        return null;
+    } finally {
+        if (key) state.redownloadingErrorIds.delete(key);
+        if (state.activeView === 'logs') renderErrorLogs();
+    }
+}
+
+function redownloadErrorEntry(entry, transport = 'auto') {
+    const { resultUrl, providerTaskId } = extractRecoverableErrorInfo(entry);
+    return redownloadResultPayload({
+        url: resultUrl,
+        taskId: entry.taskId || '',
+        errorLogId: entry.id || '',
+        providerId: entry.providerId || '',
+        providerName: entry.providerName || '',
+        providerTaskId,
+        protocol: entry.protocol || '',
+        model: entry.model || '',
+        ratio: entry.details?.ratio || '1:1',
+        imageSize: entry.details?.imageSize || ''
+    }, transport, entry.id);
+}
+
 function handleIncomingErrorLog(entry) {
     if (!entry?.id) return;
     const existingIndex = state.errorLogs.findIndex(item => item.id === entry.id);
@@ -1236,13 +1340,21 @@ function handleIncomingErrorLog(entry) {
     state.errorLogs.unshift(entry);
     state.errorLogs.sort((left, right) => Number(right.lastSeenAt || right.timestamp)
         - Number(left.lastSeenAt || left.timestamp));
-    if (state.activeView !== 'logs') state.errorLogUnreadCount += 1;
-    else state.errorLogUnreadCount = 0;
+    if (state.activeView !== 'logs' && existingIndex < 0) state.errorLogUnreadCount += 1;
+    else if (state.activeView === 'logs') state.errorLogUnreadCount = 0;
     updateErrorLogBadge();
     if (state.activeView === 'logs') renderErrorLogs();
     else if (existingIndex < 0) {
         const explanation = ux.explainError(entry);
-        showToast(`${explanation.title}：${explanation.advice}`, 'error');
+        const recoverable = extractRecoverableErrorInfo(entry);
+        const toastAction = (recoverable.resultUrl || recoverable.providerTaskId)
+            ? {
+                key: entry.id,
+                label: recoverable.resultUrl ? '重新下载' : '拉取结果',
+                onClick: () => redownloadErrorEntry(entry, 'auto')
+            }
+            : null;
+        showToast(`${explanation.title}：${explanation.advice}`, 'error', toastAction);
     }
 }
 
@@ -1389,6 +1501,59 @@ function createErrorLogElement(entry) {
         renderErrorLogs();
     });
     article.appendChild(summary);
+    const recoverable = extractRecoverableErrorInfo(entry);
+    const actionsRow = document.createElement('div');
+    actionsRow.className = 'error-log-actions';
+
+    if (recoverable.resultUrl || recoverable.providerTaskId) {
+        const busyTransport = state.redownloadingErrorIds.get(entry.id) || '';
+        const isBusy = !!busyTransport;
+        const hasUrl = !!recoverable.resultUrl;
+        const buttons = [
+            {
+                transport: 'auto',
+                primary: true,
+                icon: hasUrl ? 'download' : 'cloud-download',
+                label: busyTransport === 'auto'
+                    ? (hasUrl ? '代理/直连下载中...' : '正在拉取结果...')
+                    : (hasUrl ? (recoverable.recovered ? '再次下载' : '重新下载') : '拉取结果并下载'),
+                title: hasUrl ? '自动多轮交替通过代理和直连重试下载' : '向 Grsai 查询已生成结果并自动通过代理和直连下载'
+            },
+            {
+                transport: 'proxy',
+                primary: false,
+                icon: 'globe',
+                label: busyTransport === 'proxy' ? '代理下载中...' : '代理重试',
+                title: '通过代理多次重试下载'
+            },
+            {
+                transport: 'direct',
+                primary: false,
+                icon: 'zap',
+                label: busyTransport === 'direct' ? '直连下载中...' : '直连重试',
+                title: '跳过代理直接连接，多次重试下载'
+            }
+        ];
+        for (const spec of buttons) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = spec.primary ? 'error-log-redownload-button primary' : 'error-log-redownload-button';
+            btn.dataset.redownloadTransport = spec.transport;
+            btn.title = spec.title;
+            btn.disabled = isBusy;
+            btn.innerHTML = `<i data-lucide="${spec.icon}"></i><span>${spec.label}</span>`;
+            btn.addEventListener('click', () => redownloadErrorEntry(entry, spec.transport));
+            actionsRow.appendChild(btn);
+        }
+        if (recoverable.recovered?.filePath || recoverable.recovered?.fileName) {
+            const badge = document.createElement('span');
+            badge.className = 'error-log-recovered-badge';
+            badge.textContent = `已保存（${formatDownloadRouteLabel(recoverable.recovered.route)}）`;
+            if (recoverable.recovered.filePath) badge.title = recoverable.recovered.filePath;
+            actionsRow.appendChild(badge);
+        }
+    }
+
     const action = document.createElement('button');
     action.type = 'button'; action.className = 'error-log-copy-button';
     const actions = { provider: ['检查供应商设置', 'image'], network: ['检查网络设置', 'network'], concurrency: ['调整并发设置', 'concurrency'], output: ['检查保存目录', 'output'] };
@@ -1398,13 +1563,20 @@ function createErrorLogElement(entry) {
         if (!next) return copyErrorLog(entry);
         openSettings(); setSettingsMode(next[1]);
     });
-    article.appendChild(action);
+    actionsRow.appendChild(action);
+    article.appendChild(actionsRow);
 
     if (expanded) {
         const detail = document.createElement('div');
         detail.className = 'error-log-detail';
+        const triedRoutesLabel = Array.isArray(entry.details?.triedRoutes) && entry.details.triedRoutes.length
+            ? entry.details.triedRoutes.map(formatDownloadRouteLabel).join('、')
+            : '';
         const fields = [
             ['原始错误', entry.message],
+            ['下载链接', recoverable.resultUrl],
+            ['供应商任务 ID', recoverable.providerTaskId],
+            ['已尝试线路', triedRoutesLabel],
             ['错误代码', entry.code],
             ['HTTP 状态', entry.httpStatus || ''],
             ['供应商', entry.providerName || entry.providerId],
@@ -1439,12 +1611,30 @@ function createErrorLogElement(entry) {
             detail.appendChild(pre);
         }
 
+        const detailActions = document.createElement('div');
+        detailActions.className = 'error-log-detail-actions';
         const copyButton = document.createElement('button');
         copyButton.className = 'error-log-copy-button';
         copyButton.type = 'button';
         copyButton.innerHTML = '<i data-lucide="copy"></i><span>复制诊断信息</span>';
         copyButton.addEventListener('click', () => copyErrorLog(entry));
-        detail.appendChild(copyButton);
+        detailActions.appendChild(copyButton);
+        if (recoverable.resultUrl) {
+            const copyUrlButton = document.createElement('button');
+            copyUrlButton.className = 'error-log-copy-button';
+            copyUrlButton.type = 'button';
+            copyUrlButton.innerHTML = '<i data-lucide="link"></i><span>复制下载链接</span>';
+            copyUrlButton.addEventListener('click', async () => {
+                try {
+                    await window.picgenDesktop.copyText(recoverable.resultUrl);
+                    showToast('下载链接已复制');
+                } catch (error) {
+                    showToast(`复制失败: ${error.message}`);
+                }
+            });
+            detailActions.appendChild(copyUrlButton);
+        }
+        detail.appendChild(detailActions);
         article.appendChild(detail);
     }
     return article;
@@ -8257,6 +8447,14 @@ async function handleSocketMessage(type, task) {
         applyProviderRoutingConfig(task || {});
         return;
     }
+    if (type === 'task:redownloaded') {
+        if (task?.result) {
+            mergeHistoryRecord(task.result);
+            if (task.taskId) state.savedImageTaskIds.add(task.taskId);
+            if (task.result.id) state.savedImageTaskIds.add(task.result.id);
+        }
+        return;
+    }
     if (!task) return;
     if (type.startsWith('task:')) applyQueueTask(task);
 
@@ -8312,8 +8510,41 @@ async function handleSocketMessage(type, task) {
     if (type === 'task:failed') {
         sequence.runningTasks.delete(task.id);
         sequence.taskProgress.delete(task.id);
-        const explanation = ux.explainError({ ...task, message: task.error });
-        showToast(`${explanation.title}：${explanation.advice}`, 'error');
+        const explanation = ux.explainError({
+            ...task,
+            message: task.error,
+            details: {
+                ...(task.resultUrl ? { resultUrl: task.resultUrl } : {}),
+                ...(task.providerTaskId ? { providerTaskId: task.providerTaskId } : {})
+            }
+        });
+        const recoverable = extractRecoverableErrorInfo({
+            ...task,
+            message: task.error,
+            details: {
+                resultUrl: task.resultUrl,
+                providerTaskId: task.providerTaskId
+            }
+        });
+        const toastAction = (recoverable.resultUrl || recoverable.providerTaskId)
+            ? {
+                key: task.id,
+                label: recoverable.resultUrl ? '重新下载' : '拉取结果',
+                onClick: () => redownloadResultPayload({
+                    url: recoverable.resultUrl,
+                    taskId: task.id,
+                    providerId: task.providerId || '',
+                    providerName: task.providerName || '',
+                    providerTaskId: recoverable.providerTaskId,
+                    protocol: task.protocol || '',
+                    model: task.model || '',
+                    ratio: task.ratio || '1:1',
+                    imageSize: task.imageSize || '',
+                    prompt: task.prompt || ''
+                }, 'auto', task.id)
+            }
+            : null;
+        showToast(`${explanation.title}：${explanation.advice}`, 'error', toastAction);
         checkSequenceDone(sequence);
         return;
     }
@@ -11611,7 +11842,7 @@ function setConnectionStatus(_online) {
     // The local server connection is internal to the desktop app; no visible status is needed.
 }
 
-function showToast(message, kind = '') {
+function showToast(message, kind = '', action = null) {
     if (window.PicGenAppica?.showToast) {
         // Keep the legacy node synchronized for existing smoke scripts while all
         // visible feedback is rendered by Appica's centered Toast portal.
@@ -11619,11 +11850,14 @@ function showToast(message, kind = '') {
             el.toast.textContent = String(message ?? '');
             el.toast.hidden = true;
         }
-        return window.PicGenAppica.showToast(message, kind);
+        return window.PicGenAppica.showToast(message, kind, action);
     }
     clearTimeout(state.toastTimer);
     el.toast.textContent = message;
-    if (kind === 'error') {
+    if (action?.label && typeof action?.onClick === 'function') {
+        const button = document.createElement('button'); button.type = 'button'; button.textContent = String(action.label);
+        button.addEventListener('click', () => { el.toast.hidden = true; action.onClick(); }); el.toast.appendChild(button);
+    } else if (kind === 'error') {
         const button = document.createElement('button'); button.type = 'button'; button.textContent = '查看错误日志';
         button.addEventListener('click', () => { el.toast.hidden = true; openErrorLogs(); }); el.toast.appendChild(button);
     }

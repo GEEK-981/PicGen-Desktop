@@ -92,7 +92,7 @@ function toastIcon(kind = '') {
   return React.createElement('svg', { width: 20, height: 20, viewBox: '0 0 24 24', fill: 'none', stroke: color, strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, React.createElement('path', { d: path }));
 }
 
-function showToast(message, kind = '') {
+function showToast(message, kind = '', action = null) {
   const normalizedKind = kind === 'error' ? 'error' : kind === 'warning' ? 'warning' : kind === 'success' ? 'success' : 'info';
   const collapsed = document.body?.classList.contains('collapsed');
   if (collapsed) registerLauncherNotification(normalizedKind);
@@ -101,8 +101,9 @@ function showToast(message, kind = '') {
   // expanded workspace and must never cover the floating icon.
   if (collapsed) return null;
   const text = String(message ?? '');
-  const groupKey = `${normalizedKind}:${text}`;
-  if (normalizedKind === 'error') {
+  const actionKey = action?.key ? `:${action.key}` : '';
+  const groupKey = `${normalizedKind}:${text}${actionKey}`;
+  if (normalizedKind === 'error' && !actionKey) {
     const existing = repeatedErrorToasts.get(groupKey);
     if (existing) {
       existing.count += 1;
@@ -117,7 +118,15 @@ function showToast(message, kind = '') {
     timeout: normalizedKind === 'error' ? 10000 : 5000,
     data: { icon: toastIcon(normalizedKind) },
   };
-  if (normalizedKind === 'error') {
+  if (action?.label && typeof action?.onClick === 'function') {
+    options.actionProps = {
+      children: String(action.label),
+      onClick: () => {
+        toastManager.close();
+        action.onClick();
+      },
+    };
+  } else if (normalizedKind === 'error') {
     options.actionProps = {
       children: '查看错误日志',
       onClick: () => {
@@ -127,7 +136,7 @@ function showToast(message, kind = '') {
     };
   }
   const id = toastManager.add(options);
-  if (normalizedKind === 'error') {
+  if (normalizedKind === 'error' && !actionKey) {
     const timeout = options.timeout;
     repeatedErrorToasts.set(groupKey, {
       id,

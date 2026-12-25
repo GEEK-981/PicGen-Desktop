@@ -69,6 +69,8 @@ class TaskQueue {
             // Agent tasks carry their own route (price / chosen supplier); null = global settings.
             routing: normalizeTaskRouting(taskData.routing),
             result: null,
+            resultUrl: '',
+            providerTaskId: '',
             error: null,
             progress: null,
             attempts: [],
@@ -363,6 +365,8 @@ class TaskQueue {
                 task.phase = error?.ambiguous ? 'outcome-uncertain' : 'failed';
                 task.completedAt = Date.now();
                 task.error = error.message;
+                task.resultUrl = error?.resultUrl || task.resultUrl || '';
+                task.providerTaskId = error?.providerTaskId || task.providerTaskId || '';
                 this.onTaskEvent('task:failed', this._safeTask(task));
                 this._reportFailure(task, error);
                 console.error(`[TaskQueue] failed: ${task.id}`, error);
@@ -398,6 +402,18 @@ class TaskQueue {
         for (const task of this.tasks.values()) this.cancel(task.id);
     }
 
+    markTaskRedownloaded(taskId, savedResult, resultUrl = '') {
+        const task = this.tasks.get(taskId);
+        if (!task || task.status !== 'failed') return null;
+        if (resultUrl) task.resultUrl = resultUrl;
+        task.result = savedResult;
+        task.status = 'completed';
+        task.phase = 'completed';
+        task.error = null;
+        task.completedAt = Date.now();
+        return this._safeTask(task);
+    }
+
     _safeTask(task) {
         return {
             id: task.id,
@@ -420,6 +436,8 @@ class TaskQueue {
             modelPricing: task.modelPricing,
             routing: task.routing ? { strategy: task.routing.strategy, groupIds: [...task.routing.groupIds] } : null,
             error: task.error,
+            ...(task.resultUrl ? { resultUrl: task.resultUrl } : {}),
+            ...(task.providerTaskId ? { providerTaskId: task.providerTaskId } : {}),
             progress: task.progress,
             attempts: task.attempts.map(attempt => ({ ...attempt })),
             createdAt: task.createdAt,
@@ -466,6 +484,9 @@ class TaskQueue {
                 imageSize: task.imageSize,
                 // 结果图已在供应商生成但没下载下来时留下原链接（Grsai 2 小时内可再取回）。
                 ...(error?.resultUrl ? { resultUrl: error.resultUrl } : {}),
+                ...(error?.providerTaskId ? { providerTaskId: error.providerTaskId } : {}),
+                ...(Array.isArray(error?.triedRoutes) && error.triedRoutes.length ? { triedRoutes: error.triedRoutes } : {}),
+                ...(Array.isArray(error?.downloadAttempts) && error.downloadAttempts.length ? { downloadAttempts: error.downloadAttempts } : {}),
                 attempts: task.attempts.map(attempt => ({
                     index: attempt.index,
                     providerId: attempt.providerId,

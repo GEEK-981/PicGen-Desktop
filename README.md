@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/GEEK-981/PicGen-Desktop/releases/latest"><b>下载最新版 2.3.27</b></a>
+  <a href="https://github.com/GEEK-981/PicGen-Desktop/releases/latest"><b>下载最新版 2.3.28</b></a>
   ·
   <a href="#使用说明">使用说明</a>
   ·
@@ -33,7 +33,7 @@ PicGen 是一个常驻桌面的生图小窗：平时缩成屏幕边上的一个�
 
 ## 下载安装
 
-1. 打开 [Releases 页面](https://github.com/GEEK-981/PicGen-Desktop/releases/latest)，下载 `PicGen-2.3.27-x64.exe`。
+1. 打开 [Releases 页面](https://github.com/GEEK-981/PicGen-Desktop/releases/latest)，下载 `PicGen-2.3.28-x64.exe`。
 2. 这是**便携版**，不用安装，双击就能运行。系统要求 Windows 10 / 11 64 位。
 3. 第一次运行会在 exe 旁边创建 `PicGenData` 文件夹，里面是你的供应商配置、历史图片和加密密钥用的环境。**换电脑或换位置时，把 exe 和 `PicGenData` 整个文件夹一起搬走**，配置和历史就都还在。
 4. Windows 可能提示"已保护你的电脑"（因为没有代码签名），点"更多信息 → 仍要运行"即可。
@@ -374,6 +374,11 @@ PicGen 按模型名判断协议和能力。请确认模型名和供应商文档�
 
 **我的图片和 Key 会被上传吗？**
 不会。PicGen 只请求你自己配置的接口地址；相似图分析用的是内置在软件里的本地模型。
+
+## 2.3.28 更新内容
+
+- **结果图下载支持「代理 + 直连」多轮交替重试与手动重新下载**：获取到结果图下载链接但下载失败时，自动在代理（含已配置代理、环境变量及 Windows 系统代理）与直连之间多轮交替重试（默认 6 次，Grsai 在 15 分钟窗口内持续交替重试），并支持直连公共 DNS 兜底；错误日志完整保留带签名参数的下载链接且按链接独立去重，卡片和失败提示均新增 **「重新下载」**（自动交替代理与直连）、**「代理重试」**、**「直连重试」** 按钮，下载成功后直接保存到历史图片，不重复提交生图、不重复扣费。
+- **修复 Grsai 4K 轮询超时与报错遮盖**：将 Grsai 异步生图超时放宽至 10 分钟（对齐 MiniMax / ToAPIs），超时日志保留 Grsai 任务 ID 并在错误日志中支持 **「拉取结果并下载」** 直接找回官网已生成的图片；修复 Grsai 任务失败时误读外层 `msg: "success"` 导致显示「Grsai 图片任务失败: success」的问题，改为显示真实的 `failure_reason` / `error`。
 
 ## 2.3.27 更新内容
 

@@ -182,7 +182,29 @@ async function publicAddressesFor(hostname) {
         .map(([address]) => address);
 }
 
-function downloadAgentFor(url, address) {
+function directAgentFor(url) {
+    return String(url || '').startsWith('http:') ? httpAgent : httpsAgent;
+}
+
+function downloadAgentFor(url, address, route = null) {
+    if (route?.kind === 'proxy' && route.proxyUrl) {
+        return proxyAgentFor(route.proxyUrl, url);
+    }
+    if (route?.kind === 'direct') {
+        if (!address) return directAgentFor(url);
+        const parsed = new URL(url);
+        if (parsed.protocol === 'http:') {
+            return new http.Agent({
+                ...KEEP_ALIVE_OPTIONS,
+                lookup: (_hostname, _options, callback) => callback(null, address, 4)
+            });
+        }
+        return new https.Agent({
+            ...KEEP_ALIVE_OPTIONS,
+            lookup: (_hostname, _options, callback) => callback(null, address, 4),
+            servername: parsed.hostname
+        });
+    }
     if (!address) return agentFor(url);
     const proxyUrl = resolveProxyUrl(url);
     if (proxyUrl) return proxyAgentFor(proxyUrl, url);
@@ -194,17 +216,72 @@ function downloadAgentFor(url, address) {
     });
 }
 
-function fetchDownload(url, address, signal) {
-    if (!address) return fetch(url, { agent: agentFor(url), signal });
+function fetchDownload(url, address, signal, route = null) {
+    const useAddress = route?.kind === 'proxy' ? '' : address;
+    if (!useAddress) return fetch(url, { agent: downloadAgentFor(url, '', route), signal });
     const parsed = new URL(url);
     const pinned = new URL(url);
-    const isIpv6 = net.isIP(address) === 6;
-    pinned.hostname = isIpv6 ? `[${address}]` : address;
+    const isIpv6 = net.isIP(useAddress) === 6;
+    pinned.hostname = isIpv6 ? `[${useAddress}]` : useAddress;
     return fetch(pinned, {
-        agent: downloadAgentFor(url, address),
+        agent: downloadAgentFor(url, useAddress, route),
         signal,
         headers: { Host: parsed.host }
     });
+}
+
+async function resolveAvailableProxyUrl(targetUrl, options = {}) {
+    const { environmentProxyFor, detectSystemProxyFor, normalizeCustomProxy } = require('./proxyConfig');
+    const explicit = String(options.proxyUrl || '').trim();
+    if (explicit) {
+        try { return normalizeCustomProxy(explicit); } catch { return ''; }
+    }
+    const active = resolveProxyUrl(targetUrl);
+    if (active) return active;
+    if (proxyState.customProxy) {
+        try { return normalizeCustomProxy(proxyState.customProxy); } catch { /* ignore */ }
+    }
+    const envProxy = environmentProxyFor(targetUrl);
+    if (envProxy) {
+        try { return normalizeCustomProxy(envProxy); } catch { /* ignore */ }
+    }
+    if (options.discoverSystemProxy === false) return '';
+    return detectSystemProxyFor(targetUrl).catch(() => '');
+}
+
+async function resolveDownloadRoutes(url, callbacks = {}) {
+    const transport = ['auto', 'proxy', 'direct'].includes(String(callbacks.downloadTransport || '').toLowerCase())
+        ? String(callbacks.downloadTransport).toLowerCase()
+        : 'auto';
+    if (transport === 'direct') {
+        return [{ kind: 'direct', proxyUrl: '', label: '直连' }];
+    }
+    const activeProxy = resolveProxyUrl(url);
+    const availableProxy = await resolveAvailableProxyUrl(url, callbacks);
+    if (transport === 'proxy') {
+        if (!availableProxy) {
+            throw createApiError('未检测到可用代理，请先在「网络设置」中填写代理地址或开启系统代理', {
+                retryable: false,
+                ambiguous: true,
+                countsAsFailure: false,
+                code: 'NO_PROXY_CONFIGURED'
+            });
+        }
+        return [{ kind: 'proxy', proxyUrl: availableProxy, label: '代理' }];
+    }
+    if (activeProxy) {
+        return [
+            { kind: 'proxy', proxyUrl: activeProxy, label: '代理' },
+            { kind: 'direct', proxyUrl: '', label: '直连' }
+        ];
+    }
+    if (availableProxy) {
+        return [
+            { kind: 'direct', proxyUrl: '', label: '直连' },
+            { kind: 'proxy', proxyUrl: availableProxy, label: '代理' }
+        ];
+    }
+    return [{ kind: 'direct', proxyUrl: '', label: '直连' }];
 }
 
 function isCertificateError(error) {
@@ -292,10 +369,11 @@ const API_CONFIG = {
     PROMPT_TIMEOUT: 180000, // 提示词优化/反推：慢模型经中转首字就可能等很久，用户可随时手动停止
     IMAGE_EDIT_TIMEOUT: 240000, // 4分钟（考虑编辑操作更复杂）
     OPENAI_IMAGE_TIMEOUT: 240000, // 4分钟（根据供应商反馈3分钟内完成，留1分钟余量）
+    GRSAI_IMAGE_TIMEOUT: 600000, // 10分钟（Grsai 4K 异步生图高峰期易超过4分钟，对齐 MiniMax/ToAPIs）
     GEMINI_IMAGE_TIMEOUT: 240000, // Gemini图片生成超时
     DOWNLOAD_RETRY_BASE_DELAY: 400, // 下载重试基础延迟（ms）
     DOWNLOAD_RETRY_MAX_DELAY: 30000, // 退避上限：链接长期有效时重试间隔最多拉到 30 秒
-    DOWNLOAD_MAX_RETRIES: 3, // 下载最大重试次数（从4降到3）
+    DOWNLOAD_MAX_RETRIES: 6, // 下载最大重试次数（覆盖代理+直连多轮交替重试）
     // 单次下载：连续这么久一个字节都没收到才算卡住。原来是 60 秒「整包」期限，
     // 4K 图经代理、多张并发时 60 秒传不完就被判 ETIMEDOUT，重试又从零开始。
     DOWNLOAD_IDLE_TIMEOUT: 30000,
@@ -1415,10 +1493,14 @@ async function uploadToImageHost(base64Data, mimeType, options = {}) {
 }
 
 async function downloadImageAsBase64(url, callbacks = {}) {
+    if (String(url || '').startsWith('data:image/')) {
+        return parseDataUrl(url, null);
+    }
     const downloadStartTime = Date.now();
+    const routes = await resolveDownloadRoutes(url, callbacks);
     emitProgress(callbacks, {
         phase: 'downloading',
-        message: 'Downloading generated image'
+        message: `Downloading generated image (${routes[0].label})`
     });
     const maxAttempts = Math.max(1, Number(callbacks.downloadRetryAttempts) || API_CONFIG.DOWNLOAD_MAX_RETRIES);
     const configuredDelayMs = Number(callbacks.downloadRetryDelayMs);
@@ -1436,17 +1518,43 @@ async function downloadImageAsBase64(url, callbacks = {}) {
     let addressOverride = '';
     let triedPublicDns = false;
     let publicCandidates = [];
+    const triedKinds = new Set();
+    const downloadAttempts = [];
+    let completedAttempts = 0;
 
     for (let attempt = 1; ; attempt += 1) {
         throwIfAborted(callbacks.signal);
+        const routeIndex = (attempt - 1) % routes.length;
+        const route = routes[routeIndex];
+        const attemptAddress = route.kind === 'direct' ? addressOverride : '';
+        const attemptStartedAt = Date.now();
+        triedKinds.add(route.kind);
         try {
-            const { buffer, contentType } = await readDownload(url, addressOverride, callbacks, { idleTimeoutMs, totalTimeoutMs });
+            const { buffer, contentType } = await readDownload(url, attemptAddress, callbacks, {
+                idleTimeoutMs,
+                totalTimeoutMs,
+                route
+            });
             const downloadTime = Date.now() - downloadStartTime;
-            const result = { base64: buffer.toString('base64'), mimeType: contentType };
-            console.log(`[Download] 成功: ${host}${addressOverride ? ` via ${addressOverride}` : ''}, 耗时${downloadTime}ms, 大小${(buffer.length / 1024).toFixed(2)}KB, 尝试${attemptLabel(attempt)}`);
+            completedAttempts += 1;
+            downloadAttempts.push({
+                attempt: completedAttempts,
+                route: route.kind,
+                proxy: route.proxyUrl ? sanitizeProxyUrl(route.proxyUrl) : '',
+                ok: true,
+                durationMs: Date.now() - attemptStartedAt
+            });
+            const result = {
+                base64: buffer.toString('base64'),
+                mimeType: contentType,
+                downloadRoute: route.kind,
+                downloadProxy: route.proxyUrl ? sanitizeProxyUrl(route.proxyUrl) : '',
+                downloadAttempts: downloadAttempts.slice(-12)
+            };
+            console.log(`[Download] 成功: ${host} (${route.label}${attemptAddress ? ` via ${attemptAddress}` : ''}), 耗时${downloadTime}ms, 大小${(buffer.length / 1024).toFixed(2)}KB, 尝试${attemptLabel(attempt)}`);
             emitProgress(callbacks, {
                 phase: 'downloaded',
-                message: 'Generated image downloaded',
+                message: `Generated image downloaded (${route.label})`,
                 displayProgress: 95
             });
             return result;
@@ -1454,8 +1562,19 @@ async function downloadImageAsBase64(url, callbacks = {}) {
             throwIfAborted(callbacks.signal);
             if (error.name === 'AbortError') throw error;
             lastError = error;
+            completedAttempts += 1;
+            downloadAttempts.push({
+                attempt: completedAttempts,
+                route: route.kind,
+                proxy: route.proxyUrl ? sanitizeProxyUrl(route.proxyUrl) : '',
+                ok: false,
+                code: error.code || '',
+                status: Number(error.status) || 0,
+                error: describeDownloadError(error),
+                durationMs: Date.now() - attemptStartedAt
+            });
             // 已经收到响应头说明地址是通的，只是传得慢或中途断了，换 DNS 没意义。
-            if (!error.receivedHeaders && shouldTryPublicDns(error) && !resolveProxyUrl(url)) {
+            if (route.kind === 'direct' && !error.receivedHeaders && shouldTryPublicDns(error)) {
                 if (!triedPublicDns) {
                     triedPublicDns = true;
                     const hostname = (() => {
@@ -1469,20 +1588,32 @@ async function downloadImageAsBase64(url, callbacks = {}) {
                 // 逐个试公共 DNS 给出的地址，这几次不占下载重试次数。
                 const next = publicCandidates.shift();
                 if (next) {
-                    console.warn(`[Download] ${host}${addressOverride ? ` via ${addressOverride}` : ''} 失败 (${error.code})，改用公共 DNS ${next} 重试`);
+                    console.warn(`[Download] ${host} (${route.label}${attemptAddress ? ` via ${attemptAddress}` : ''}) 失败 (${error.code})，改用公共 DNS ${next} 重试`);
                     addressOverride = next;
                     attempt -= 1;
                     continue;
                 }
+                addressOverride = '';
             }
-            const retryable = DOWNLOAD_RETRYABLE_CODES.has(error.code) || isRetryableStatus(error.status);
-            const waitMs = Math.min(API_CONFIG.DOWNLOAD_RETRY_MAX_DELAY, baseDelayMs * (2 ** Math.min(attempt - 1, 16)));
+            const retryable = isRetryableDownloadError(error);
+            const canTryAlternateRoute = routes.length > 1
+                && triedKinds.size < routes.length
+                && error.status !== 404
+                && error.status !== 410;
+            const shouldContinue = retryable || canTryAlternateRoute;
+            const nextRoute = routes[attempt % routes.length];
+            const round = Math.floor((attempt - 1) / routes.length) + 1;
+            // 同轮内切换线路（代理 <-> 直连）缩短等待，尽快验证备用线路；跨轮则指数退避。
+            const switchingRouteInRound = routes.length > 1 && nextRoute.kind !== route.kind && routeIndex < routes.length - 1;
+            const waitMs = switchingRouteInRound
+                ? Math.min(1000, baseDelayMs)
+                : Math.min(API_CONFIG.DOWNLOAD_RETRY_MAX_DELAY, baseDelayMs * (2 ** Math.min(round - 1, 16)));
             const hasMore = retryDeadline ? Date.now() + waitMs < retryDeadline : attempt < maxAttempts;
-            console.warn(`[Download] ${host} 第 ${attemptLabel(attempt)} 次失败: ${describeDownloadError(error)}${retryable && hasMore ? `，${Math.round(waitMs / 1000)} 秒后重试` : ''}`);
-            if (!retryable || !hasMore) break;
+            console.warn(`[Download] ${host} (${route.label}) 第 ${attemptLabel(attempt)} 次失败: ${describeDownloadError(error)}${shouldContinue && hasMore ? `，${Math.max(0, Math.round(waitMs / 1000))} 秒后改用${nextRoute.label}重试` : ''}`);
+            if (!shouldContinue || !hasMore) break;
             emitProgress(callbacks, {
                 phase: 'downloading',
-                message: `Retrying result download (${retryDeadline ? attempt + 1 : `${attempt + 1}/${maxAttempts}`})`,
+                message: `Retrying result download (${retryDeadline ? attempt + 1 : `${attempt + 1}/${maxAttempts}`} · ${nextRoute.label})`,
                 displayProgress: 90
             });
             await delay(waitMs, callbacks.signal);
@@ -1490,8 +1621,11 @@ async function downloadImageAsBase64(url, callbacks = {}) {
     }
 
     const elapsedMinutes = Math.max(1, Math.round((Date.now() - downloadStartTime) / 60000));
+    const routeSummary = triedKinds.size > 1
+        ? '代理与直连'
+        : (triedKinds.has('proxy') ? '代理' : '直连');
     const error = createApiError(
-        `图片已在供应商生成，但从 ${host} 下载失败：${describeDownloadError(lastError)}`
+        `图片已在供应商生成，但从 ${host} 下载失败（已通过${routeSummary}重试 ${completedAttempts} 次）：${describeDownloadError(lastError)}`
             + (retryDeadline ? `（已持续重试约 ${elapsedMinutes} 分钟）` : ''),
         {
             retryable: false,
@@ -1501,12 +1635,28 @@ async function downloadImageAsBase64(url, callbacks = {}) {
         }
     );
     error.resultUrl = url;
+    error.triedRoutes = [...triedKinds];
+    error.downloadAttempts = downloadAttempts.slice(-12);
     throw error;
 }
 
 const DOWNLOAD_RETRYABLE_CODES = new Set([
-    'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE'
+    'ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED',
+    'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ECONNABORTED', 'ESOCKETTIMEDOUT',
+    'ERR_SOCKET_CLOSED', 'ERR_STREAM_PREMATURE_CLOSE', 'EPROTO',
+    'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+    ...CERT_FAILURE_CODES
 ]);
+
+const DOWNLOAD_RETRYABLE_STATUSES = new Set([407, 408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526]);
+
+function isRetryableDownloadError(error) {
+    if (!error) return false;
+    if (DOWNLOAD_RETRYABLE_CODES.has(error.code)) return true;
+    if (DOWNLOAD_RETRYABLE_STATUSES.has(Number(error.status))) return true;
+    if (error.type === 'system' || error.type === 'request-timeout') return true;
+    return false;
+}
 
 function describeDownloadError(error) {
     if (!error) return '未知错误';
@@ -1517,13 +1667,14 @@ function describeDownloadError(error) {
 
 // 下载一次结果图。期限按「空闲」计：连接、响应头、正文任何一段连续 idleTimeoutMs 没进展才判超时；
 // totalTimeoutMs 只是兜底，防止极慢的涓流永远占着任务。
-async function readDownload(url, address, callbacks, { idleTimeoutMs, totalTimeoutMs }) {
+async function readDownload(url, address, callbacks, { idleTimeoutMs, totalTimeoutMs, route = null }) {
     const signal = callbacks.signal;
     throwIfAborted(signal);
     const controller = createLinkedAbortController(signal);
     let expired = '';
     let idleTimer = null;
     let response = null;
+    const routeSuffix = route?.label ? ` · ${route.label}` : '';
     const armIdle = () => {
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => { expired = 'idle'; controller.abort(); }, idleTimeoutMs);
@@ -1531,7 +1682,7 @@ async function readDownload(url, address, callbacks, { idleTimeoutMs, totalTimeo
     const totalTimer = setTimeout(() => { expired = 'total'; controller.abort(); }, totalTimeoutMs);
     armIdle();
     try {
-        response = await fetchDownload(url, address, controller.signal);
+        response = await fetchDownload(url, address, controller.signal, route);
         if (!response.ok) {
             response.body?.destroy();
             const error = new Error(`下载图片失败: HTTP ${response.status}`);
@@ -1553,8 +1704,8 @@ async function readDownload(url, address, callbacks, { idleTimeoutMs, totalTimeo
                 emitProgress(callbacks, {
                     phase: 'downloading',
                     message: expectedBytes
-                        ? `Downloading generated image (${mb(received)}/${mb(expectedBytes)} MB)`
-                        : `Downloading generated image (${mb(received)} MB)`,
+                        ? `Downloading generated image (${mb(received)}/${mb(expectedBytes)} MB${routeSuffix})`
+                        : `Downloading generated image (${mb(received)} MB${routeSuffix})`,
                     displayProgress: 90
                 });
             }
@@ -1580,6 +1731,82 @@ async function readDownload(url, address, callbacks, { idleTimeoutMs, totalTimeo
         controller.abort();
         controller.dispose();
     }
+}
+
+async function fetchGrsaiTaskResult({ provider, apiKey, protocol = '', model = '', taskId, signal, downloadTransport = 'auto', proxyUrl = '', discoverSystemProxy } = {}) {
+    if (!provider || !apiKey || !taskId) {
+        throw new Error('查询 Grsai 任务结果缺少供应商地址、API Key 或任务 ID');
+    }
+    const useGptImage = String(protocol || '').toLowerCase() === 'grsai-gpt-image'
+        || grsaiGptImage.shouldUse(provider, model, protocol);
+    const reqSpec = useGptImage
+        ? { url: grsaiGptImage.resultUrl(provider, taskId), method: 'GET', body: null }
+        : (() => {
+            const built = grsaiNanoBanana.buildResultRequest(provider, taskId);
+            return { url: built.url, method: 'POST', body: JSON.stringify(built.body) };
+        })();
+    const routes = await resolveDownloadRoutes(reqSpec.url, { downloadTransport, proxyUrl, discoverSystemProxy });
+    const maxAttempts = Math.max(routes.length * 2, 2);
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        throwIfAborted(signal);
+        const route = routes[(attempt - 1) % routes.length];
+        try {
+            const data = await withRequestTimeout(signal, 20000, async reqSignal => {
+                const headers = { Accept: 'application/json', Authorization: `Bearer ${apiKey}` };
+                if (reqSpec.method === 'POST') headers['Content-Type'] = 'application/json';
+                const response = await fetch(reqSpec.url, {
+                    method: reqSpec.method,
+                    headers,
+                    body: reqSpec.body,
+                    signal: reqSignal,
+                    agent: downloadAgentFor(reqSpec.url, '', route)
+                });
+                const text = await response.text();
+                let parsed;
+                try { parsed = JSON.parse(text || '{}'); } catch { parsed = {}; }
+                if (!response.ok) {
+                    throw createApiError(`Grsai 结果查询失败: ${response.status} - ${text.slice(0, 200)}`, {
+                        status: response.status,
+                        retryable: isRetryableStatus(response.status)
+                    });
+                }
+                return parsed;
+            });
+            if (useGptImage) {
+                const resultUrl = grsaiGptImage.extractResultUrl(data);
+                const state = grsaiGptImage.state(data);
+                if (resultUrl) return { status: 'completed', resultUrl, route: route.kind, state };
+                if (grsaiGptImage.isFailed(state)) {
+                    return { status: 'failed', reason: data.msg || data.message || data.error || state || 'failed', route: route.kind };
+                }
+                if (grsaiGptImage.isDone(state)) {
+                    throw new Error(`Grsai GPT Image 已完成但没有图片 URL: ${JSON.stringify(data).slice(0, 240)}`);
+                }
+                return { status: 'running', state: state || 'running', route: route.kind };
+            }
+            if (!grsaiNanoBanana.isSuccess(data)) {
+                throw new Error(`Grsai 结果查询失败: ${data.msg || data.message || data.error || JSON.stringify(data).slice(0, 240)}`);
+            }
+            const state = grsaiNanoBanana.resultState(data);
+            const resultUrl = grsaiNanoBanana.extractResultUrl(data);
+            if (resultUrl) return { status: 'completed', resultUrl, route: route.kind, state };
+            if (grsaiNanoBanana.isCompletedState(state)) {
+                throw new Error(`Grsai 任务已完成但没有图片 URL: ${JSON.stringify(data).slice(0, 240)}`);
+            }
+            if (grsaiNanoBanana.isFailedState(state)) {
+                return { status: 'failed', reason: grsaiNanoBanana.extractFailureReason(data) || state || 'failed', route: route.kind };
+            }
+            return { status: 'running', state: state || 'running', route: route.kind };
+        } catch (error) {
+            if (error?.name === 'AbortError' && signal?.aborted) throw error;
+            lastError = error;
+            const retryable = isRetryableDownloadError(error) || error?.retryable || (routes.length > 1 && attempt < routes.length);
+            if (!retryable || attempt >= maxAttempts) break;
+            await delay(Math.min(1000, 300 * attempt), signal);
+        }
+    }
+    throw lastError || new Error('Grsai 结果查询失败');
 }
 
 async function reversePrompt(config) {
@@ -2413,7 +2640,9 @@ async function generateImageRequest(config, callbacks = {}) {
             if (useMinimaxImage) {
                 // The server itself waits up to 600 s; giving up earlier only orphans a paid image.
                 currentTimeoutMs = minimaxImage.TIMEOUT_MS;
-            } else if (useGrsaiGptImage || useGrsaiNanoBanana || useOpenAIImages || isXAI) {
+            } else if (useGrsaiGptImage || useGrsaiNanoBanana) {
+                currentTimeoutMs = API_CONFIG.GRSAI_IMAGE_TIMEOUT;
+            } else if (useOpenAIImages || isXAI) {
                 currentTimeoutMs = API_CONFIG.OPENAI_IMAGE_TIMEOUT;
             } else if (isDoubaoSeedream) {
                 currentTimeoutMs = API_CONFIG.OPENAI_IMAGE_TIMEOUT;
@@ -2555,6 +2784,7 @@ async function generateImageRequest(config, callbacks = {}) {
                     }
                     const taskId = grsaiGptImage.extractId(data);
                     if (!taskId) throw new Error(`Grsai GPT Image 响应缺少任务 ID 或图片 URL: ${JSON.stringify(data).slice(0, 240)}`);
+                    acceptedProviderTaskId = taskId;
                     const pollIntervalMs = Math.max(200, Number(callbacks.grsaiPollIntervalMs ?? generationConfig.grsaiPollIntervalMs) || 1200);
                     const pollDeadline = Date.now() + Math.max(1000, currentTimeoutMs - 1000);
                     while (Date.now() < pollDeadline) {
@@ -2628,7 +2858,8 @@ async function generateImageRequest(config, callbacks = {}) {
                             return downloaded;
                         }
                         if (grsaiNanoBanana.isFailedState(state)) {
-                            throw new Error(`Grsai 图片任务失败: ${pollData.msg || pollData.message || state}`);
+                            const reason = grsaiNanoBanana.extractFailureReason(pollData);
+                            throw new Error(`Grsai 图片任务失败: ${reason || JSON.stringify(pollData).slice(0, 240)}`);
                         }
                     }
                     throw createApiError(`Grsai 图片任务轮询超时（taskId=${taskId}）`, { retryable: false, ambiguous: true, code: 'OUTCOME_UNCERTAIN' });
@@ -2672,8 +2903,9 @@ async function generateImageRequest(config, callbacks = {}) {
             const isAbortError = error.name === 'AbortError' || /aborted|abort/i.test(error.message || '');
             let normalizedError = error;
             if (isAbortError && didTimeout) {
+                const taskHint = acceptedProviderTaskId ? `（taskId=${acceptedProviderTaskId}）` : '';
                 normalizedError = createApiError(
-                    `本地等待超时：${Math.round(currentTimeoutMs / 1000)} 秒内没有收到图片生成响应；结果状态未知，PicGen 不会自动重复提交`,
+                    `本地等待超时：${Math.round(currentTimeoutMs / 1000)} 秒内没有收到图片生成响应${taskHint}；结果状态未知，PicGen 不会自动重复提交`,
                     { retryable: false, ambiguous: true, countsAsFailure: true, code: 'OUTCOME_UNCERTAIN' }
                 );
             } else if (isAbortError) {
@@ -3012,6 +3244,8 @@ function parseDataUrl(dataUrl, usageMetadata) {
 
 module.exports = {
     generateImage,
+    downloadImageAsBase64,
+    fetchGrsaiTaskResult,
     optimizePrompt,
     reversePrompt,
     discoverImageProviderCapabilities,
@@ -3045,6 +3279,9 @@ module.exports = {
         publicAddressesFor,
         shouldTryPublicDns,
         downloadAgentFor,
-        fetchDownload
+        fetchDownload,
+        resolveDownloadRoutes,
+        resolveAvailableProxyUrl,
+        isRetryableDownloadError
     }
 };

@@ -8,7 +8,15 @@
         const status = Number(entry.httpStatus || entry.status) || Number(text.match(/\b(4\d\d|5\d\d)\b/)?.[1]);
         if (/SELF_SIGNED|UNABLE_TO_VERIFY|CERT_|ERR_CERT/i.test(text))
             return { title: '结果图下载被假证书拦住', advice: '图片已经生成，但下载地址的证书不是正规证书，多半是本机 DNS 或安全软件劫持。换 DNS（如 223.5.5.5）或暂时退出拦截软件后再试；不要关闭证书校验。', action: 'network' };
-        if (/OUTCOME_UNCERTAIN|outcome-uncertain|RESULT_DOWNLOAD_FAILED|结果.*不确定|已在供应商生成|轮询超时/i.test(text))
+        if (entry.code === 'RESULT_DOWNLOAD_FAILED' || /RESULT_DOWNLOAD_FAILED|已在供应商生成/.test(text))
+            return {
+                title: '图片已生成，下载失败',
+                advice: entry.details?.resultUrl
+                    ? '已获取到图片下载链接，不会重复扣费。可直接点击「重新下载」（自动尝试代理与直连），或手动选择代理/直连重试。'
+                    : '图片已在供应商生成但下载中断，请先到供应商后台核对，避免重复生成。',
+                action: 'logs'
+            };
+        if (/OUTCOME_UNCERTAIN|outcome-uncertain|结果.*不确定|轮询超时/i.test(text))
             return { title: '生成结果尚未确认', advice: '供应商可能已经生成并计费。请先到供应商后台核对任务，再决定是否重新生成。', action: 'logs' };
         if (/quota|balance|credit|insufficient|余额|额度不足/i.test(text) || status === 402)
             return { title: '供应商额度不足', advice: '请检查供应商余额和模型额度，或选择其他可用供应商。', action: 'provider' };

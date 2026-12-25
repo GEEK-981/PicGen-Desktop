@@ -13,6 +13,9 @@ test('error advice preserves uncertain billing and distinguishes quota from rate
     assert.equal(ux.explainError({ code: 'ENOTFOUND' }).action, 'network');
     assert.equal(ux.explainError({ code: 'RESULT_DOWNLOAD_FAILED', message: 'DEPTH_ZERO_SELF_SIGNED_CERT' }).title, '结果图下载被假证书拦住');
     assert.equal(ux.explainError({ code: 'RESULT_DOWNLOAD_FAILED', message: 'DEPTH_ZERO_SELF_SIGNED_CERT' }).action, 'network');
+    const downloadable = ux.explainError({ code: 'RESULT_DOWNLOAD_FAILED', message: 'ETIMEDOUT', details: { resultUrl: 'https://cdn.example/img.png' } });
+    assert.equal(downloadable.title, '图片已生成，下载失败');
+    assert.match(downloadable.advice, /重新下载/);
 });
 
 test('reference reordering preserves image identity and updates resolved mention positions', () => {

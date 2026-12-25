@@ -1,6 +1,7 @@
 const fs = require('fs/promises');
 const path = require('path');
 const os = require('os');
+const { execFile } = require('child_process');
 
 function defaultProxyConfigFile() {
     return path.join(os.homedir(), '.picgen', 'proxy-config.json');
@@ -40,6 +41,93 @@ function normalizeCustomProxy(value) {
     }
     if (!parsed.hostname) throw new Error(`代理地址缺少主机名: ${raw}`);
     return parsed.toString().replace(/\/$/, '');
+}
+
+function isLoopbackHost(targetUrl = '') {
+    try {
+        const host = new URL(String(targetUrl)).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        return host === 'localhost' || host === '::1' || host === '0.0.0.0' || /^127\./.test(host);
+    } catch {
+        return false;
+    }
+}
+
+function parseWindowsProxyServer(rawServer = '', targetUrl = '') {
+    const raw = String(rawServer || '').trim();
+    if (!raw) return '';
+    const isHttps = !String(targetUrl || '').startsWith('http:');
+    let candidate = '';
+    if (raw.includes('=')) {
+        const entries = new Map();
+        for (const part of raw.split(/[;\s]+/)) {
+            const eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            const scheme = part.slice(0, eq).trim().toLowerCase();
+            const value = part.slice(eq + 1).trim();
+            if (scheme && value) entries.set(scheme, value);
+        }
+        candidate = isHttps
+            ? (entries.get('https') || entries.get('http') || '')
+            : (entries.get('http') || entries.get('https') || '');
+    } else {
+        candidate = raw;
+    }
+    if (!candidate || /^socks/i.test(candidate)) return '';
+    try {
+        return normalizeCustomProxy(candidate);
+    } catch {
+        return '';
+    }
+}
+
+let cachedWindowsSystemProxy = { checkedAt: 0, rawServer: '' };
+let systemProxyDetectorOverride = null;
+
+function setSystemProxyDetector(detector) {
+    systemProxyDetectorOverride = typeof detector === 'function' ? detector : null;
+    cachedWindowsSystemProxy = { checkedAt: 0, rawServer: '' };
+}
+
+async function readWindowsRegistryProxyRaw() {
+    if (process.platform !== 'win32') return '';
+    const now = Date.now();
+    if (now - cachedWindowsSystemProxy.checkedAt < 15000) {
+        return cachedWindowsSystemProxy.rawServer;
+    }
+    const rawServer = await new Promise(resolve => {
+        execFile(
+            'reg',
+            ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+            { windowsHide: true, timeout: 1500 },
+            (error, stdout) => {
+                if (error || !stdout) return resolve('');
+                const enabled = /^\s*ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/im.exec(stdout);
+                if (!enabled || parseInt(enabled[1], 16) === 0) return resolve('');
+                const server = /^\s*ProxyServer\s+REG_SZ\s+(.+)$/im.exec(stdout);
+                resolve(server ? server[1].trim() : '');
+            }
+        );
+    });
+    cachedWindowsSystemProxy = { checkedAt: now, rawServer };
+    return rawServer;
+}
+
+async function detectSystemProxyFor(targetUrl = '') {
+    const envProxy = environmentProxyFor(targetUrl);
+    if (envProxy) {
+        try { return normalizeCustomProxy(envProxy); } catch { /* ignore unsupported socks/invalid env proxy */ }
+    }
+    if (systemProxyDetectorOverride) {
+        try {
+            const detected = await systemProxyDetectorOverride(targetUrl);
+            return detected ? normalizeCustomProxy(detected) : '';
+        } catch {
+            return '';
+        }
+    }
+    if (isLoopbackHost(targetUrl)) return '';
+    const rawServer = await readWindowsRegistryProxyRaw();
+    return parseWindowsProxyServer(rawServer, targetUrl);
 }
 
 function environmentProxyFor(targetUrl = '') {
@@ -120,5 +208,9 @@ module.exports = {
     PROXY_MODES,
     normalizeMode,
     normalizeCustomProxy,
-    environmentProxyFor
+    environmentProxyFor,
+    isLoopbackHost,
+    parseWindowsProxyServer,
+    detectSystemProxyFor,
+    setSystemProxyDetector
 };

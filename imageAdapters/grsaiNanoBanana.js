@@ -133,6 +133,38 @@ function isFailedState(state = '') {
     return ['failed', 'failure', 'error', 'cancelled', 'canceled', 'rejected'].includes(String(state).toLowerCase());
 }
 
+function extractFailureReason(payload = {}) {
+    const data = Array.isArray(payload.data)
+        ? (payload.data[0] || payload)
+        : (payload.data && typeof payload.data === 'object' ? payload.data : payload);
+    const candidates = [
+        data.failure_reason,
+        data.failureReason,
+        data.error_message,
+        data.errorMessage,
+        data.error,
+        data.reason,
+        data.message,
+        data.msg,
+        payload.failure_reason,
+        payload.failureReason,
+        payload.error
+    ];
+    for (const candidate of candidates) {
+        if (candidate && typeof candidate === 'object') {
+            const nested = firstDefined(candidate.message, candidate.msg, candidate.reason, candidate.code);
+            const nestedText = String(nested || '').trim();
+            if (nestedText && nestedText.toLowerCase() !== 'success') return nestedText;
+            continue;
+        }
+        const text = String(candidate || '').trim();
+        if (text && text.toLowerCase() !== 'success') return text;
+    }
+    const envelopeMsg = String(payload.msg || payload.message || '').trim();
+    if (envelopeMsg && envelopeMsg.toLowerCase() !== 'success') return envelopeMsg;
+    return '';
+}
+
 module.exports = {
     GRSAI_PROTOCOL,
     normalizeBaseUrl,
@@ -147,6 +179,7 @@ module.exports = {
     extractTaskId,
     resultState,
     extractResultUrl,
+    extractFailureReason,
     isSuccess,
     isCompletedState,
     isFailedState
